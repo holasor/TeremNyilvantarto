@@ -9,7 +9,7 @@ import {
   DoorOpen,
   User,
 } from 'lucide-react'
-import { apiFetch } from '../api'
+import { apiFetch, apiFetchAllPages } from '../api'
 
 const weekdays = [
   'Hétfő',
@@ -34,8 +34,14 @@ function getStatus(booking, movements) {
     (movement) =>
       Number(movement.felhasznaloid) === Number(booking.felhasznaloid) &&
       !movement.visszaadva &&
-      new Date(movement.kiadasideje) >= start &&
-      new Date(movement.kiadasideje) <= end
+      (
+        Number(movement.foglalasid) === Number(booking.id) ||
+        (
+          !movement.foglalasid &&
+          new Date(movement.kiadasideje) >= start &&
+          new Date(movement.kiadasideje) <= end
+        )
+      )
   )
 
   if (end < now) {
@@ -119,18 +125,14 @@ export default function Bookings() {
     setError('')
 
     try {
-      const endpoints = [
-        'foglalasok',
-        'felhasznalok',
-        'termek',
-        'kulcsmozgasok',
-      ]
+      const endpoints = ['felhasznalok', 'termek', 'kulcsmozgasok']
 
-      const responses = await Promise.all(
-        endpoints.map((endpoint) =>
-          apiFetch(endpoint)
-        )
-      )
+      const [bookingData, responses] = await Promise.all([
+        apiFetchAllPages('foglalasok'),
+        Promise.all(
+          endpoints.map((endpoint) => apiFetch(endpoint))
+        ),
+      ])
 
       const failed = responses.find((response) => !response.ok)
 
@@ -138,10 +140,9 @@ export default function Bookings() {
         throw new Error('Nem sikerült betölteni a naptár adatait.')
       }
 
-      const [bookingData, userData, roomData, movementData] =
-        await Promise.all(
-          responses.map((response) => response.json())
-        )
+      const [userData, roomData, movementData] = await Promise.all(
+        responses.map((response) => response.json())
+      )
 
       setBookings(bookingData)
       setUsers(userData)

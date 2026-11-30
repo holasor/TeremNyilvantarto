@@ -7,10 +7,35 @@ import {
   User,
   RefreshCw,
   Search,
+  X,
 } from 'lucide-react'
 
 import buildingImage from '../assets/projektlab-mik.png'
-import { apiFetch } from '../api'
+import { apiFetch, apiFetchAllPages } from '../api'
+
+function parseApiDate(value) {
+  const dateValue = String(value)
+  return new Date(/[zZ]|[+-]\d{2}:\d{2}$/.test(dateValue)
+    ? dateValue
+    : `${dateValue}Z`)
+}
+
+function toLocalDateTimeInput(date) {
+  const localDate = new Date(
+    date.getTime() - date.getTimezoneOffset() * 60 * 1000
+  )
+  return localDate.toISOString().slice(0, 16)
+}
+
+function formatDateTime(value) {
+  return parseApiDate(value).toLocaleString('hu-HU', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
 
 const floors = [
   { id: 'basement', label: 'Alagsor', number: 'B' },
@@ -39,33 +64,38 @@ const floorClickAreas = [
   { id: 'basement', top: 93.3, height: 5.8 },
 ]
 
-export default function KeyManagement() {
+export default function KeyManagement({ canManageKeys = false }) {
   const [selectedFloor, setSelectedFloor] = useState('0')
   const [rooms, setRooms] = useState([])
   const [keys, setKeys] = useState([])
   const [users, setUsers] = useState([])
+  const [bookings, setBookings] = useState([])
   const [movements, setMovements] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
   const [search, setSearch] = useState('')
+  const [issueKey, setIssueKey] = useState(null)
+  const [issueMode, setIssueMode] = useState('booking')
+  const [selectedBookingId, setSelectedBookingId] = useState('')
+  const [issueForm, setIssueForm] = useState({
+    felhasznaloid: '',
+    kezdet: '',
+    hatarido: '',
+  })
+  const [saving, setSaving] = useState(false)
 
   async function loadData() {
     setLoading(true)
     setError('')
 
     try {
-      const endpoints = [
-        'termek',
-        'kulcsok',
-        'felhasznalok',
-        'kulcsmozgasok',
-      ]
+      const endpoints = ['termek', 'kulcsok', 'felhasznalok', 'kulcsmozgasok']
 
-      const responses = await Promise.all(
-        endpoints.map(endpoint =>
-          apiFetch(endpoint)
-        )
-      )
+      const [bookingData, responses] = await Promise.all([
+        apiFetchAllPages('foglalasok'),
+        Promise.all(endpoints.map(endpoint => apiFetch(endpoint))),
+      ])
 
       if (responses.some(response => !response.ok)) {
         throw new Error('Nem sikerült betölteni az adatokat.')
@@ -79,6 +109,7 @@ export default function KeyManagement() {
       setRooms(roomData)
       setKeys(keyData)
       setUsers(userData)
+      setBookings(bookingData)
       setMovements(movementData)
     } catch (err) {
       setError(err.message)
@@ -109,7 +140,7 @@ export default function KeyManagement() {
       .filter(m => Number(m.kulcsid) === Number(keyId))
       .sort(
         (a, b) =>
-          new Date(b.kiadasideje) - new Date(a.kiadasideje)
+          parseApiDate(b.kiadasideje) - parseApiDate(a.kiadasideje)
       )[0]
   }
 
@@ -117,10 +148,25 @@ export default function KeyManagement() {
     const movement = getLatestMovement(key.id)
 
     if (movement && !movement.visszaadva) {
+      const now = new Date()
+      const start = parseApiDate(movement.kiadasideje)
+      const isScheduled = start > now
+      const isOverdue = movement.visszaveteli_hatarido
+        ? now >= parseApiDate(movement.visszaveteli_hatarido)
+        : now - start > 24 * 60 * 60 * 1000
       return {
-        label: 'Kiadva',
-        color: 'bg-amber-100 text-amber-700',
+        label: isScheduled
+          ? 'Lefoglalva'
+          : isOverdue
+            ? 'Késésben'
+            : 'Kiadva',
+        color: isScheduled
+          ? 'bg-blue-100 text-blue-700'
+          : isOverdue
+            ? 'bg-rose-100 text-rose-700'
+            : 'bg-amber-100 text-amber-700',
         movement,
+        isScheduled,
       }
     }
 
@@ -128,6 +174,124 @@ export default function KeyManagement() {
       label: 'Elérhető',
       color: 'bg-emerald-100 text-emerald-700',
       movement,
+    }
+  }
+
+  function getBookingsForKey(key) {
+    const now = new Date()
+    return bookings
+      .filter(
+        booking =>
+          String(booking.teremid) === String(key.teremid) &&
+          booking.statusz === 'aktiv' &&
+          parseApiDate(booking.veg) > now
+      )
+      .sort((a, b) => parseApiDate(a.kezdet) - parseApiDate(b.kezdet))
+  }
+
+  function startKeyIssue(key) {
+    const now = new Date()
+    const roomBookings = getBookingsForKey(key)
+    setIssueKey(key)
+    setIssueMode(roomBookings.length ? 'booking' : 'manual')
+    setSelectedBookingId(roomBookings.length ? String(roomBookings[0].id) : '')
+    setIssueForm({
+      felhasznaloid: users.length ? String(users[0].id) : '',
+      kezdet: toLocalDateTimeInput(now),
+      hatarido: toLocalDateTimeInput(
+        new Date(now.getTime() + 60 * 60 * 1000)
+      ),
+    })
+    setError('')
+    setMessage('')
+  }
+
+  function cancelKeyIssue() {
+    setIssueKey(null)
+    setSelectedBookingId('')
+  }
+
+  async function submitKeyIssue(event) {
+    event.preventDefault()
+    if (!issueKey) return
+
+    const booking = bookings.find(
+      item => String(item.id) === selectedBookingId
+    )
+    if (issueMode === 'booking' && !booking) {
+      setError('Válassz egy érvényes foglalást.')
+      return
+    }
+
+    setSaving(true)
+    setError('')
+    setMessage('')
+
+    const payload = issueMode === 'booking' && booking
+      ? {
+          kulcsid: issueKey.id,
+          felhasznaloid: booking.felhasznaloid,
+          kiadasideje: booking.kezdet,
+          visszaveteli_hatarido: booking.veg,
+          foglalasid: booking.id,
+        }
+      : {
+          kulcsid: issueKey.id,
+          felhasznaloid: Number(issueForm.felhasznaloid),
+          kiadasideje: new Date(issueForm.kezdet).toISOString(),
+          visszaveteli_hatarido: new Date(issueForm.hatarido).toISOString(),
+        }
+
+    try {
+      const response = await apiFetch('kulcsmozgasok', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (!response.ok) {
+        const result = await response.json()
+        throw new Error(result.detail || 'Nem sikerült kiadni a kulcsot.')
+      }
+
+      const issuedMovement = await response.json()
+      cancelKeyIssue()
+      await loadData()
+      setMessage(
+        parseApiDate(issuedMovement.kiadasideje) > new Date()
+          ? 'A kulcskiadás időszaka rögzítve; a kulcs a kezdő időponttól lesz kiadva.'
+          : 'A kulcskiadás sikeresen rögzítve.'
+      )
+    } catch (issueError) {
+      setError(issueError.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function returnKey(movement) {
+    setSaving(true)
+    setError('')
+    setMessage('')
+    try {
+      const response = await apiFetch(
+        `kulcsmozgasok/${movement.id}/visszavetel`,
+        { method: 'POST' }
+      )
+      if (!response.ok) {
+        const result = await response.json()
+        throw new Error(result.detail || 'Nem sikerült visszavenni a kulcsot.')
+      }
+
+      await loadData()
+      setMessage(
+        parseApiDate(movement.kiadasideje) > new Date()
+          ? 'A tervezett kulcskiadás lemondva.'
+          : 'A kulcs visszavétele rögzítve.'
+      )
+    } catch (returnError) {
+      setError(returnError.message)
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -157,7 +321,7 @@ export default function KeyManagement() {
 
   const basementKeys = keys.filter(key => {
     const roomExists = rooms.some(
-      room => Number(room.id) === Number(key.teremid)
+      room => String(room.id) === String(key.teremid)
     )
 
     return !roomExists || key.teremid == null
@@ -167,7 +331,7 @@ export default function KeyManagement() {
     ? basementKeys
     : visibleRooms.flatMap(room =>
         keys.filter(
-          key => Number(key.teremid) === Number(room.id)
+          key => String(key.teremid) === String(room.id)
         )
       )
 
@@ -203,6 +367,144 @@ export default function KeyManagement() {
             <RefreshCw size={17} />
           </button>
         </div>
+      )}
+
+      {message && (
+        <p className="rounded-xl bg-emerald-50 p-4 text-sm text-emerald-700" role="status">
+          {message}
+        </p>
+      )}
+
+      {issueKey && canManageKeys && (
+        <form
+          onSubmit={submitKeyIssue}
+          className="space-y-4 rounded-2xl border border-blue-100 bg-white p-5 shadow-sm"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="font-semibold text-slate-900">
+                Kulcskiadás · K-{String(issueKey.id).padStart(3, '0')}
+              </h2>
+              <p className="text-sm text-slate-500">
+                Terem {rooms.find(room => String(room.id) === String(issueKey.teremid))?.teremszam || issueKey.teremid}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={cancelKeyIssue}
+              className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
+              aria-label="Kulcskiadás bezárása"
+            >
+              <X size={18} />
+            </button>
+          </div>
+
+          <label className="block space-y-1 text-sm text-slate-600">
+            Kiadás módja
+            <select
+              value={issueMode}
+              onChange={event => setIssueMode(event.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900"
+            >
+              <option
+                value="booking"
+                disabled={getBookingsForKey(issueKey).length === 0}
+              >
+                Foglaláshoz kötve
+              </option>
+              <option value="manual">Egyedi időszak</option>
+            </select>
+          </label>
+
+          {issueMode === 'booking' ? (
+            <label className="block space-y-1 text-sm text-slate-600">
+              Foglalás
+              <select
+                required
+                value={selectedBookingId}
+                onChange={event => setSelectedBookingId(event.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900"
+              >
+                {getBookingsForKey(issueKey).map(booking => (
+                  <option key={booking.id} value={booking.id}>
+                    {formatDateTime(booking.kezdet)} – {formatDateTime(booking.veg)}
+                    {' · '}
+                    {getUserName(booking.felhasznaloid)}
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-slate-500">
+                A terem, a foglaló és az időszak a foglalásból kerül beállításra.
+              </p>
+            </label>
+          ) : (
+            <>
+              <label className="block space-y-1 text-sm text-slate-600">
+                Felhasználó
+                <select
+                  required
+                  value={issueForm.felhasznaloid}
+                  onChange={event =>
+                    setIssueForm({ ...issueForm, felhasznaloid: event.target.value })
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900"
+                >
+                  <option value="" disabled>Válassz felhasználót</option>
+                  {users.map(item => (
+                    <option key={item.id} value={item.id}>{item.nev}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="space-y-1 text-sm text-slate-600">
+                  Kezdő időpont
+                  <input
+                    required
+                    type="datetime-local"
+                    value={issueForm.kezdet}
+                    onChange={event =>
+                      setIssueForm({ ...issueForm, kezdet: event.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900"
+                  />
+                </label>
+                <label className="space-y-1 text-sm text-slate-600">
+                  Visszahozatali határidő
+                  <input
+                    required
+                    type="datetime-local"
+                    min={issueForm.kezdet}
+                    value={issueForm.hatarido}
+                    onChange={event =>
+                      setIssueForm({ ...issueForm, hatarido: event.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900"
+                  />
+                </label>
+              </div>
+            </>
+          )}
+
+          <p className="text-xs text-slate-500">
+            A határidő után a kulcs késedelmesnek számít, de csak tényleges visszavételkor válik újra elérhetővé.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="submit"
+              disabled={saving || (issueMode === 'manual' && users.length === 0)}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+            >
+              {saving ? 'Mentés...' : 'Kiadás rögzítése'}
+            </button>
+            <button
+              type="button"
+              onClick={cancelKeyIssue}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-50"
+            >
+              Mégse
+            </button>
+          </div>
+        </form>
       )}
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-5">
@@ -346,7 +648,7 @@ export default function KeyManagement() {
               {selectedFloor !== 'basement' &&
                 visibleRooms.map(room => {
                   const roomKeys = keys.filter(
-                    key => Number(key.teremid) === Number(room.id)
+                    key => String(key.teremid) === String(room.id)
                   )
 
                   return (
@@ -391,17 +693,48 @@ export default function KeyManagement() {
                                 </p>
 
                                 {status.movement && !status.movement.visszaadva && (
-                                  <p className="mt-1 flex items-center gap-1 text-xs text-slate-500">
-                                    <User size={12} />
-                                    {getUserName(status.movement.felhasznaloid)}
-                                  </p>
+                                  <div className="mt-1 space-y-1">
+                                    <p className="flex items-center gap-1 text-xs text-slate-500">
+                                      <User size={12} />
+                                      {getUserName(status.movement.felhasznaloid)}
+                                    </p>
+                                    <p className="text-xs text-slate-500">
+                                      {formatDateTime(status.movement.kiadasideje)}
+                                      {' – '}
+                                      {status.movement.visszaveteli_hatarido
+                                        ? formatDateTime(status.movement.visszaveteli_hatarido)
+                                        : 'nincs határidő'}
+                                    </p>
+                                  </div>
                                 )}
                               </div>
                             </div>
 
-                            <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${status.color}`}>
-                              {status.label}
-                            </span>
+                            <div className="flex flex-col items-end gap-2">
+                              <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${status.color}`}>
+                                {status.label}
+                              </span>
+                              {canManageKeys && status.movement && !status.movement.visszaadva && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => returnKey(status.movement)}
+                                  className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-white disabled:opacity-50"
+                                >
+                                  {status.isScheduled ? 'Lemondás' : 'Visszavétel'}
+                                </button>
+                              )}
+                              {canManageKeys && status.label === 'Elérhető' && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => startKeyIssue(key)}
+                                  className="rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                                >
+                                  Kiadás
+                                </button>
+                              )}
+                            </div>
                           </div>
                         )
                       })}

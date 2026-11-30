@@ -18,6 +18,10 @@ export default function App() {
   const isAdmin = Boolean(
     loggedInUser && loggedInUser.szerepkor === 'Admin'
   )
+  const canManageKeys = Boolean(
+    loggedInUser &&
+    ['Admin', 'Portás'].includes(loggedInUser.szerepkor)
+  )
 
   function handleLogin(user) {
     sessionStorage.setItem('loggedInUser', JSON.stringify(user))
@@ -52,7 +56,10 @@ export default function App() {
       >
         <Route path="/" element={<Dashboard />} />
         <Route path="/foglalasok" element={<Bookings />} />
-        <Route path="kulcskezeles" element={<KeyManagement />} />
+        <Route
+          path="kulcskezeles"
+          element={<KeyManagement canManageKeys={canManageKeys} />}
+        />
         <Route
           path="/termek"
           element={<RoomManagement isAdmin={isAdmin} />}
