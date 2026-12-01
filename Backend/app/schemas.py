@@ -11,6 +11,11 @@ class FelhasznaloBase(BaseModel):
 class FelhasznaloCreate(FelhasznaloBase):
     password: str
 
+class FelhasznaloAdminCreate(BaseModel):
+    nev: str
+    email: EmailStr
+    password: str
+
 class UserLogin(BaseModel):
     email: EmailStr = Field(..., alias="username")
     password: str
@@ -52,8 +57,8 @@ class KulcsBase(BaseModel):
     teremid: str
     statusz: str
 
-class KulcsCreate(KulcsBase):
-    pass
+class KulcsCreate(BaseModel):
+    teremid: str
 
 class KulcsResponse(KulcsBase):
     id: int
@@ -78,17 +83,28 @@ class FoglalasResponse(FoglalasBase):
     class Config:
         from_attributes = True
 
+class PaginatedFoglalasResponse(BaseModel):
+    items: list[FoglalasResponse]
+    page: int
+    limit: int
+    total: int
+    pages: int
+
 class KulcsMozgasBase(BaseModel):
     kulcsid: int
     felhasznaloid: int
-    visszavetelideje: Optional[datetime] = None
 
 class KulcsMozgasCreate(KulcsMozgasBase):
     kiadasideje: datetime
+    visszaveteli_hatarido: Optional[datetime] = None
+    foglalasid: Optional[int] = None
 
 class KulcsMozgasResponse(KulcsMozgasBase):
     id: int
     kiadasideje: datetime
+    visszaveteli_hatarido: Optional[datetime] = None
+    visszavetelideje: Optional[datetime] = None
+    foglalasid: Optional[int] = None
     visszaadva: bool
 
     class Config:
@@ -146,6 +162,7 @@ class MesterkulcsJogosultsagCreate(MesterkulcsJogosultsagBase):
 
 class MesterkulcsJogosultsagResponse(MesterkulcsJogosultsagBase):
     id: int
+    lejarat: datetime
 
     class Config:
         from_attributes = True

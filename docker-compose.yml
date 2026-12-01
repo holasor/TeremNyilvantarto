@@ -36,6 +36,13 @@ services:
       - TOKEN_SECRET=${TOKEN_SECRET:-}
       - NO_SHOW_GRACE_MINUTES=${NO_SHOW_GRACE_MINUTES:-15}
       - KEY_OVERDUE_HOURS=${KEY_OVERDUE_HOURS:-24}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USERNAME=${SMTP_USERNAME:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_FROM_EMAIL=${SMTP_FROM_EMAIL:-}
+      - SMTP_USE_SSL=${SMTP_USE_SSL:-false}
+      - SMTP_STARTTLS=${SMTP_STARTTLS:-true}
     depends_on:
       db:
         condition: service_healthy

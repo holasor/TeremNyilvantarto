@@ -12,7 +12,7 @@ import {
   MapPin,
   RefreshCw,
 } from 'lucide-react'
-import { apiFetch } from '../api'
+import { apiFetch, apiFetchAllPages } from '../api'
 
 const iconStyles = {
   blue: 'bg-blue-50 text-blue-600',
@@ -21,10 +21,17 @@ const iconStyles = {
   rose: 'bg-rose-50 text-rose-600',
 }
 
+function parseApiDate(value) {
+  const dateValue = String(value)
+  return new Date(/[zZ]|[+-]\d{2}:\d{2}$/.test(dateValue)
+    ? dateValue
+    : `${dateValue}Z`)
+}
+
 function formatTime(value) {
   if (!value) return '—'
 
-  return new Date(value).toLocaleTimeString('hu-HU', {
+  return parseApiDate(value).toLocaleTimeString('hu-HU', {
     hour: '2-digit',
     minute: '2-digit',
   })
@@ -33,7 +40,7 @@ function formatTime(value) {
 function formatDateTime(value) {
   if (!value) return '—'
 
-  return new Date(value).toLocaleString('hu-HU', {
+  return parseApiDate(value).toLocaleString('hu-HU', {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
@@ -54,7 +61,7 @@ function getInitials(name = '') {
 function isToday(value) {
   if (!value) return false
 
-  const date = new Date(value)
+  const date = parseApiDate(value)
   const today = new Date()
 
   return (
@@ -80,19 +87,14 @@ export default function Dashboard({ username = '' }) {
     setError('')
 
     try {
-      const endpoints = [
-        'foglalasok',
-        'kulcsok',
-        'kulcsmozgasok',
-        'termek',
-        'felhasznalok',
-      ]
+      const endpoints = ['kulcsok', 'kulcsmozgasok', 'termek', 'felhasznalok']
 
-      const responses = await Promise.all(
-        endpoints.map((endpoint) =>
-          apiFetch(endpoint)
-        )
-      )
+      const [bookings, responses] = await Promise.all([
+        apiFetchAllPages('foglalasok'),
+        Promise.all(
+          endpoints.map((endpoint) => apiFetch(endpoint))
+        ),
+      ])
 
       const failedResponse = responses.find(
         (response) => !response.ok
@@ -104,13 +106,7 @@ export default function Dashboard({ username = '' }) {
         )
       }
 
-      const [
-        bookings,
-        keys,
-        movements,
-        rooms,
-        users,
-      ] = await Promise.all(
+      const [keys, movements, rooms, users] = await Promise.all(
         responses.map((response) => response.json())
       )
 
@@ -142,8 +138,8 @@ export default function Dashboard({ username = '' }) {
   )
 
   const activeBookings = data.bookings.filter((booking) => {
-    const start = new Date(booking.kezdet)
-    const end = new Date(booking.veg)
+    const start = parseApiDate(booking.kezdet)
+    const end = parseApiDate(booking.veg)
 
     return booking.statusz !== 'no_show' && start <= now && end >= now
   })
@@ -153,7 +149,7 @@ export default function Dashboard({ username = '' }) {
   const latestMovementByKey = new Map()
 
   for (const movement of [...data.movements].sort(
-    (a, b) => new Date(b.kiadasideje) - new Date(a.kiadasideje)
+    (a, b) => parseApiDate(b.kiadasideje) - parseApiDate(a.kiadasideje)
   )) {
     if (!latestMovementByKey.has(movement.kulcsid)) {
       latestMovementByKey.set(movement.kulcsid, movement)
@@ -161,12 +157,16 @@ export default function Dashboard({ username = '' }) {
   }
 
   const checkedOutMovements = [...latestMovementByKey.values()]
-    .filter((movement) => !movement.visszaadva)
+    .filter(
+      (movement) =>
+        !movement.visszaadva &&
+        parseApiDate(movement.kiadasideje) <= now
+    )
 
-  // Temporary rule: a key is overdue after 24 hours.
   const overdueMovements = checkedOutMovements.filter(
-    (movement) =>
-      now - new Date(movement.kiadasideje) > 24 * 60 * 60 * 1000
+    (movement) => movement.visszaveteli_hatarido
+      ? now >= parseApiDate(movement.visszaveteli_hatarido)
+      : now - parseApiDate(movement.kiadasideje) > 24 * 60 * 60 * 1000
   )
 
   const availableRooms = data.rooms.filter((room) => {
@@ -202,7 +202,7 @@ export default function Dashboard({ username = '' }) {
     {
       label: 'Késedelmes leadások',
       value: overdueMovements.length,
-      detail: '24 órán túl vissza nem vett kulcsok',
+      detail: 'Határidőn túl vissza nem vett kulcsok',
       icon: Clock3,
       color: 'rose',
     },
@@ -211,7 +211,7 @@ export default function Dashboard({ username = '' }) {
   const recentMovements = [...data.movements]
     .sort(
       (a, b) =>
-        new Date(b.kiadasideje) - new Date(a.kiadasideje)
+        parseApiDate(b.kiadasideje) - parseApiDate(a.kiadasideje)
     )
     .slice(0, 4)
     .map((movement) => {
@@ -225,6 +225,8 @@ export default function Dashboard({ username = '' }) {
         (item) => item.id === key?.teremid
       )
       const returned = movement.visszaadva
+      const scheduled =
+        !returned && parseApiDate(movement.kiadasideje) > new Date()
 
       return {
         ...movement,
@@ -232,11 +234,15 @@ export default function Dashboard({ username = '' }) {
         initials: getInitials(user?.nev || 'F'),
         room: room?.teremszam || room?.id || '—',
         key: key ? `K-${String(key.id).padStart(3, '0')}` : '—',
-        action: returned ? 'Kulcs visszavétele' : 'Kulcs kiadása',
+        action: scheduled
+          ? 'Kulcs lefoglalása'
+          : returned
+            ? 'Kulcs visszavétele'
+            : 'Kulcs kiadása',
         time: formatTime(
           returned ? movement.visszavetelideje : movement.kiadasideje
         ),
-        status: returned ? 'Visszavéve' : 'Kiadva',
+        status: scheduled ? 'Lefoglalva' : returned ? 'Visszavéve' : 'Kiadva',
         type: returned ? 'in' : 'out',
       }
     })
@@ -519,7 +525,7 @@ export default function Dashboard({ username = '' }) {
               <p className="mt-1 text-xs leading-5 text-rose-700">
                 {loading
                   ? 'Adatok betöltése...'
-                  : `${overdueMovements.length} kulcs van 24 órán túl vissza nem véve.`}
+                  : `${overdueMovements.length} kulcs lépte túl a visszahozatali határidőt.`}
               </p>
             </div>
           </div>

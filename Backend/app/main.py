@@ -1,14 +1,26 @@
+import logging
 import os
 import secrets
+import smtplib
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, or_, text
 from sqlalchemy.orm import Session
 
 from . import models, schemas
@@ -25,6 +37,8 @@ TOKEN_LIFETIME = timedelta(hours=8)
 TOKEN_SECRET = os.getenv("TOKEN_SECRET") or secrets.token_urlsafe(32)
 NO_SHOW_GRACE_MINUTES = int(os.getenv("NO_SHOW_GRACE_MINUTES", "15"))
 KEY_OVERDUE_HOURS = int(os.getenv("KEY_OVERDUE_HOURS", "24"))
+MASTER_KEY_MAX_DURATION = timedelta(days=1)
+logger = logging.getLogger(__name__)
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -70,6 +84,69 @@ def _utcnow_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def _format_booking_datetime(value: datetime) -> str:
+    utc_value = value.replace(tzinfo=timezone.utc)
+    return utc_value.astimezone(ZoneInfo("Europe/Budapest")).strftime(
+        "%Y.%m.%d. %H:%M"
+    )
+
+
+def _send_booking_confirmation(
+    email: str,
+    name: str,
+    room_number: str,
+    starts_at: datetime,
+    ends_at: datetime,
+) -> None:
+    smtp_host = os.getenv("SMTP_HOST")
+    sender = os.getenv("SMTP_FROM_EMAIL")
+    if not smtp_host or not sender:
+        logger.warning(
+            "A foglalási visszaigazolás nem küldhető el: "
+            "az SMTP_HOST vagy az SMTP_FROM_EMAIL nincs beállítva."
+        )
+        return
+
+    start_text = _format_booking_datetime(starts_at)
+    end_text = _format_booking_datetime(ends_at)
+    message = EmailMessage()
+    message["Subject"] = "Foglalás visszaigazolása"
+    message["From"] = sender
+    message["To"] = email
+    message.set_content(
+        f"Kedves {name}!\n\n"
+        "A foglalásod sikeresen rögzítettük.\n"
+        f"Terem: {room_number}\n"
+        f"Foglalás időpontja: {start_text} – {end_text}\n"
+    )
+
+    use_ssl = os.getenv("SMTP_USE_SSL", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    use_starttls = os.getenv("SMTP_STARTTLS", "true").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    smtp_class = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
+    try:
+        with smtp_class(
+            smtp_host,
+            int(os.getenv("SMTP_PORT", "587")),
+            timeout=10,
+        ) as smtp:
+            if use_starttls and not use_ssl:
+                smtp.starttls()
+            username = os.getenv("SMTP_USERNAME")
+            if username:
+                smtp.login(username, os.getenv("SMTP_PASSWORD", ""))
+            smtp.send_message(message)
+    except (OSError, smtplib.SMTPException, ValueError):
+        logger.exception("A foglalási visszaigazoló email küldése sikertelen.")
+
+
 def _audit(db: Session, user_id: int, operation: str) -> None:
     db.add(
         models.AuditLogModel(
@@ -77,6 +154,36 @@ def _audit(db: Session, user_id: int, operation: str) -> None:
             idobelyeg=_utcnow_naive(),
             muvelet=operation,
         )
+    )
+    db.commit()
+
+
+def _expire_master_key_grants(
+    db: Session,
+    felhasznalo_id: int | None = None,
+) -> None:
+    now = _utcnow_naive()
+    expired_grants = db.query(
+        models.MesterkulcsJogosultsagModel.felhasznaloid
+    ).filter(
+        or_(
+            models.MesterkulcsJogosultsagModel.lejarat.is_(None),
+            models.MesterkulcsJogosultsagModel.lejarat <= now,
+        )
+    )
+    if felhasznalo_id is not None:
+        expired_grants = expired_grants.filter(
+            models.MesterkulcsJogosultsagModel.felhasznaloid == felhasznalo_id
+        )
+    expired_user_ids = [user_id for (user_id,) in expired_grants.all()]
+    if not expired_user_ids:
+        return
+
+    db.query(models.FelhasznaloModel).filter(
+        models.FelhasznaloModel.id.in_(expired_user_ids)
+    ).update(
+        {models.FelhasznaloModel.is_mesterkulcs: False},
+        synchronize_session="fetch",
     )
     db.commit()
 
@@ -161,13 +268,21 @@ async def lifespan(app: FastAPI):
                 )
     existing_columns = {
         table: {column["name"] for column in inspect(engine).get_columns(table)}
-        for table in ("FOGLALAS", "TEREM", "KULCSMOZGAS")
+        for table in (
+            "FOGLALAS",
+            "TEREM",
+            "KULCSMOZGAS",
+            "MESTERKULCS_JOGOSULTSAG",
+        )
     }
     new_columns = {
         ("FOGLALAS", "statusz"): "VARCHAR(30) NOT NULL DEFAULT 'aktiv'",
         ("FOGLALAS", "specialis_igeny"): "VARCHAR(1000) NOT NULL DEFAULT ''",
         ("TEREM", "felszereles"): "VARCHAR(1000) NOT NULL DEFAULT ''",
+        ("KULCSMOZGAS", "foglalasid"): "INTEGER NULL",
+        ("KULCSMOZGAS", "visszaveteli_hatarido"): "DATETIME NULL",
         ("KULCSMOZGAS", "visszaadva"): "BIT NOT NULL DEFAULT 0",
+        ("MESTERKULCS_JOGOSULTSAG", "lejarat"): "DATETIME NULL",
     }
     for (table, column), definition in new_columns.items():
         if column not in existing_columns[table]:
@@ -175,6 +290,15 @@ async def lifespan(app: FastAPI):
                 connection.execute(
                     text(f"ALTER TABLE {table} ADD {column} {definition}")
                 )
+    if "lejarat" not in existing_columns["MESTERKULCS_JOGOSULTSAG"]:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE MESTERKULCS_JOGOSULTSAG "
+                    "SET lejarat = :lejarat WHERE lejarat IS NULL"
+                ),
+                {"lejarat": _utcnow_naive()},
+            )
     if "visszaadva" not in existing_columns["KULCSMOZGAS"]:
         with engine.begin() as connection:
             connection.execute(
@@ -216,7 +340,8 @@ def current_user(
             detail="A felhasználó már nem létezik.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    _audit(db, user.id, "API művelet")
+    if user.is_mesterkulcs:
+        _expire_master_key_grants(db, user.id)
     return user
 
 
@@ -282,6 +407,7 @@ def login_user(user: schemas.UserLogin, db: Session = Depends(get_db)):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Helytelen email cím vagy jelszó.",
         )
+    _expire_master_key_grants(db)
     _audit(db, db_user.id, "Bejelentkezés")
     return {
         "access_token": _encode_token(db_user),
@@ -372,6 +498,31 @@ def get_felhasznalok(
     return db.query(models.FelhasznaloModel).all()
 
 
+@app.post("/felhasznalok/admin", response_model=schemas.FelhasznaloResponse)
+def create_admin_user(
+    user_data: schemas.FelhasznaloAdminCreate,
+    db: Session = Depends(get_db),
+    user: models.FelhasznaloModel = admin_user,
+):
+    if db.query(models.FelhasznaloModel).filter_by(email=user_data.email).first():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ez az email cím már regisztrálva van.",
+        )
+    db_user = models.FelhasznaloModel(
+        nev=user_data.nev,
+        email=user_data.email,
+        hashed_password=hash_password(user_data.password),
+        szerepkor="Admin",
+        is_mesterkulcs=False,
+    )
+    db.add(db_user)
+    db.commit()
+    db.refresh(db_user)
+    _audit(db, user.id, f"Admin felhasználó létrehozása: {db_user.id}")
+    return db_user
+
+
 @app.delete("/felhasznalok/{felhasznalo_id}")
 def delete_felhasznalo(
     felhasznalo_id: int,
@@ -381,17 +532,18 @@ def delete_felhasznalo(
     felhasznalo = db.query(models.FelhasznaloModel).filter_by(id=felhasznalo_id).first()
     if not felhasznalo:
         raise HTTPException(status_code=404, detail="A felhasználó nem található.")
-    if (
-        db.query(models.FoglalasModel).filter_by(felhasznaloid=felhasznalo_id).first()
-        or db.query(models.KulcsMozgasModel)
-        .filter_by(felhasznaloid=felhasznalo_id)
-        .first()
-        or db.query(models.HibajegyModel).filter_by(felhasznaloid=felhasznalo_id).first()
-        or db.query(models.MesterkulcsJogosultsagModel)
-        .filter_by(felhasznaloid=felhasznalo_id)
-        .first()
-    ):
-        raise HTTPException(status_code=409, detail="A felhasználóhoz előzmények vagy jogosultságok tartoznak.")
+    db.query(models.FoglalasModel).filter_by(
+        felhasznaloid=felhasznalo_id
+    ).delete(synchronize_session=False)
+    db.query(models.KulcsMozgasModel).filter_by(
+        felhasznaloid=felhasznalo_id
+    ).delete(synchronize_session=False)
+    db.query(models.HibajegyModel).filter_by(
+        felhasznaloid=felhasznalo_id
+    ).delete(synchronize_session=False)
+    db.query(models.MesterkulcsJogosultsagModel).filter_by(
+        felhasznaloid=felhasznalo_id
+    ).delete(synchronize_session=False)
     db.delete(felhasznalo)
     db.commit()
     _audit(db, user.id, f"Felhasználó törlése: {felhasznalo_id}")
@@ -403,7 +555,28 @@ def get_kulcsok(
     db: Session = Depends(get_db),
     _user: models.FelhasznaloModel = Depends(current_user),
 ):
-    return db.query(models.KulcsModel).all()
+    keys = db.query(models.KulcsModel).all()
+    now = _utcnow_naive()
+    open_movements = (
+        db.query(models.KulcsMozgasModel)
+        .filter(models.KulcsMozgasModel.visszavetelideje.is_(None))
+        .order_by(models.KulcsMozgasModel.kiadasideje.desc())
+        .all()
+    )
+    status_by_key = {}
+    for movement in open_movements:
+        status_by_key.setdefault(
+            movement.kulcsid,
+            "Foglalt" if movement.kiadasideje > now else "Kiadva",
+        )
+    return [
+        {
+            "id": key.id,
+            "teremid": key.teremid,
+            "statusz": status_by_key.get(key.id, "Elérhető"),
+        }
+        for key in keys
+    ]
 
 
 @app.post("/kulcsok", response_model=schemas.KulcsResponse)
@@ -414,7 +587,10 @@ def create_kulcs(
 ):
     if not db.query(models.TeremModel).filter_by(id=kulcs.teremid).first():
         raise HTTPException(status_code=404, detail="A megadott terem nem létezik.")
-    db_kulcs = models.KulcsModel(**kulcs.model_dump())
+    db_kulcs = models.KulcsModel(
+        teremid=kulcs.teremid,
+        statusz="Elérhető",
+    )
     db.add(db_kulcs)
     db.commit()
     db.refresh(db_kulcs)
@@ -455,12 +631,20 @@ def get_overdue_key_movements(
     db: Session = Depends(get_db),
     _user: models.FelhasznaloModel = key_staff,
 ):
-    cutoff = _utcnow_naive() - timedelta(hours=KEY_OVERDUE_HOURS)
+    now = _utcnow_naive()
+    cutoff = now - timedelta(hours=KEY_OVERDUE_HOURS)
     return (
         db.query(models.KulcsMozgasModel)
         .filter(
             models.KulcsMozgasModel.visszavetelideje.is_(None),
-            models.KulcsMozgasModel.kiadasideje <= cutoff,
+            models.KulcsMozgasModel.kiadasideje <= now,
+            or_(
+                models.KulcsMozgasModel.visszaveteli_hatarido <= now,
+                (
+                    models.KulcsMozgasModel.visszaveteli_hatarido.is_(None)
+                    & (models.KulcsMozgasModel.kiadasideje <= cutoff)
+                ),
+            ),
         )
         .order_by(models.KulcsMozgasModel.kiadasideje)
         .all()
@@ -473,28 +657,102 @@ def create_kulcsmozgas(
     db: Session = Depends(get_db),
     user: models.FelhasznaloModel = key_staff,
 ):
-    if not db.query(models.KulcsModel).filter_by(id=mozgas.kulcsid).first():
+    key = db.query(models.KulcsModel).filter_by(id=mozgas.kulcsid).first()
+    if not key:
         raise HTTPException(status_code=404, detail="A megadott kulcs nem található.")
-    if not db.query(models.FelhasznaloModel).filter_by(id=mozgas.felhasznaloid).first():
+    if not db.query(models.FelhasznaloModel).filter_by(
+        id=mozgas.felhasznaloid
+    ).first():
         raise HTTPException(status_code=404, detail="A megadott felhasználó nem található.")
+
+    _refresh_no_shows(db)
+    now = _utcnow_naive()
+    booking = None
+    if mozgas.foglalasid is not None:
+        booking = (
+            db.query(models.FoglalasModel)
+            .filter_by(id=mozgas.foglalasid)
+            .first()
+        )
+        if not booking:
+            raise HTTPException(status_code=404, detail="A foglalás nem található.")
+        if booking.statusz != "aktiv" or booking.veg <= now:
+            raise HTTPException(
+                status_code=409,
+                detail="A kulcs csak érvényes, még le nem járt foglaláshoz adható ki.",
+            )
+        if booking.felhasznaloid != mozgas.felhasznaloid:
+            raise HTTPException(
+                status_code=400,
+                detail="A foglalás kulcsa csak a foglalónak adható ki.",
+            )
+        if booking.teremid != key.teremid:
+            raise HTTPException(
+                status_code=400,
+                detail="A kiválasztott kulcs nem a foglaláshoz tartozó teremhez való.",
+            )
+        start = booking.kezdet
+        deadline = booking.veg
+    elif mozgas.visszaveteli_hatarido is not None:
+        start = _to_utc_naive(mozgas.kiadasideje)
+        deadline = _to_utc_naive(mozgas.visszaveteli_hatarido)
+        if deadline <= start:
+            raise HTTPException(
+                status_code=400,
+                detail="A visszahozatali határidőnek későbbinek kell lennie a kezdésnél.",
+            )
+        if deadline <= now:
+            raise HTTPException(
+                status_code=400,
+                detail="A visszahozatali határidőnek a jövőben kell lennie.",
+            )
+        conflicting_booking = (
+            db.query(models.FoglalasModel)
+            .filter(
+                models.FoglalasModel.teremid == key.teremid,
+                models.FoglalasModel.statusz == "aktiv",
+                models.FoglalasModel.kezdet < deadline,
+                models.FoglalasModel.veg > start,
+            )
+            .first()
+        )
+        if conflicting_booking:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "A kézi kulcsidőszak aktív teremfoglalással ütközik. "
+                    "Válaszd ki a hozzá tartozó foglalást."
+                ),
+            )
+    else:
+        start = now
+        deadline = None
+
     active = (
         db.query(models.KulcsMozgasModel)
         .filter_by(kulcsid=mozgas.kulcsid, visszavetelideje=None)
         .first()
     )
     if active:
-        raise HTTPException(status_code=409, detail="A kulcs már ki van adva.")
+        raise HTTPException(
+            status_code=409,
+            detail="A kulcs már ki van adva vagy egy másik időszakra le van foglalva.",
+        )
     db_mozgas = models.KulcsMozgasModel(
         kulcsid=mozgas.kulcsid,
         felhasznaloid=mozgas.felhasznaloid,
-        kiadasideje=_utcnow_naive(),
+        foglalasid=booking.id if booking else None,
+        kiadasideje=start,
+        visszaveteli_hatarido=deadline,
         visszavetelideje=None,
         visszaadva=False,
     )
+    key.statusz = "Foglalt" if start > now else "Kiadva"
     db.add(db_mozgas)
     db.commit()
     db.refresh(db_mozgas)
-    _audit(db, user.id, f"Kulcs kiadása: {mozgas.kulcsid}")
+    action = "Kulcs lefoglalása" if start > now else "Kulcs kiadása"
+    _audit(db, user.id, f"{action}: {mozgas.kulcsid}")
     return db_mozgas
 
 
@@ -509,26 +767,62 @@ def return_key(
         raise HTTPException(status_code=404, detail="A kulcsmozgás nem található.")
     if mozgas.visszavetelideje:
         raise HTTPException(status_code=409, detail="A kulcsot már visszavették.")
-    mozgas.visszavetelideje = _utcnow_naive()
+    now = _utcnow_naive()
+    is_cancelled_schedule = mozgas.kiadasideje > now
+    mozgas.visszavetelideje = now
     mozgas.visszaadva = True
+    key = db.query(models.KulcsModel).filter_by(id=mozgas.kulcsid).first()
+    if key:
+        active_movement = (
+            db.query(models.KulcsMozgasModel)
+            .filter(
+                models.KulcsMozgasModel.kulcsid == mozgas.kulcsid,
+                models.KulcsMozgasModel.visszavetelideje.is_(None),
+                models.KulcsMozgasModel.id != mozgas.id,
+            )
+            .first()
+        )
+        key.statusz = (
+            "Foglalt"
+            if active_movement and active_movement.kiadasideje > now
+            else "Kiadva" if active_movement else "Elérhető"
+        )
     db.commit()
     db.refresh(mozgas)
-    _audit(db, user.id, f"Kulcs visszavétele: {mozgas.kulcsid}")
+    action = "Kulcskiadás lemondása" if is_cancelled_schedule else "Kulcs visszavétele"
+    _audit(db, user.id, f"{action}: {mozgas.kulcsid}")
     return mozgas
 
 
-@app.get("/foglalasok", response_model=list[schemas.FoglalasResponse])
+@app.get("/foglalasok", response_model=schemas.PaginatedFoglalasResponse)
 def get_foglalasok(
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     _user: models.FelhasznaloModel = Depends(current_user),
 ):
     _refresh_no_shows(db)
-    return db.query(models.FoglalasModel).all()
+    bookings = db.query(models.FoglalasModel)
+    total = bookings.count()
+    items = (
+        bookings.order_by(models.FoglalasModel.kezdet, models.FoglalasModel.id)
+        .offset((page - 1) * limit)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "items": items,
+        "page": page,
+        "limit": limit,
+        "total": total,
+        "pages": (total + limit - 1) // limit,
+    }
 
 
 @app.post("/foglalasok", response_model=schemas.FoglalasResponse)
 def create_foglalas(
     foglalas: schemas.FoglalasCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: models.FelhasznaloModel = Depends(require_roles("Oktató", "Admin")),
 ):
@@ -538,9 +832,17 @@ def create_foglalas(
         raise HTTPException(status_code=400, detail="A foglalás végének későbbinek kell lennie.")
     if user.szerepkor != "Admin" and foglalas.felhasznaloid != user.id:
         raise HTTPException(status_code=403, detail="Csak saját nevedben foglalhatsz.")
-    if not db.query(models.FelhasznaloModel).filter_by(id=foglalas.felhasznaloid).first():
+    booking_user = (
+        db.query(models.FelhasznaloModel)
+        .filter_by(id=foglalas.felhasznaloid)
+        .first()
+    )
+    if not booking_user:
         raise HTTPException(status_code=404, detail="A megadott felhasználó nem található.")
-    if not db.query(models.TeremModel).filter_by(id=foglalas.teremid).first():
+    booking_room = (
+        db.query(models.TeremModel).filter_by(id=foglalas.teremid).first()
+    )
+    if not booking_room:
         raise HTTPException(status_code=404, detail="A megadott terem nem található.")
     _refresh_no_shows(db)
     collision = (
@@ -578,6 +880,14 @@ def create_foglalas(
     db.commit()
     db.refresh(db_foglalas)
     _audit(db, user.id, f"Foglalás létrehozása: {db_foglalas.id}")
+    background_tasks.add_task(
+        _send_booking_confirmation,
+        booking_user.email,
+        booking_user.nev,
+        booking_room.teremszam,
+        start,
+        end,
+    )
     return db_foglalas
 
 
@@ -594,6 +904,16 @@ def delete_foglalas(
         user.szerepkor != "Admin" and foglalas.felhasznaloid != user.id
     ):
         raise HTTPException(status_code=403, detail="Nincs jogosultságod a foglalás törléséhez.")
+    now = _utcnow_naive()
+    linked_movements = db.query(models.KulcsMozgasModel).filter_by(
+        foglalasid=foglalas_id
+    ).all()
+    for movement in linked_movements:
+        if not movement.visszavetelideje and movement.kiadasideje > now:
+            movement.visszavetelideje = now
+            movement.visszaadva = True
+        else:
+            movement.foglalasid = None
     db.delete(foglalas)
     db.commit()
     _audit(db, user.id, f"Foglalás törlése: {foglalas_id}")
@@ -714,7 +1034,14 @@ def get_mesterkulcs_jogosultsagok(
     db: Session = Depends(get_db),
     _user: models.FelhasznaloModel = admin_user,
 ):
-    return db.query(models.MesterkulcsJogosultsagModel).all()
+    _expire_master_key_grants(db)
+    return (
+        db.query(models.MesterkulcsJogosultsagModel)
+        .filter(
+            models.MesterkulcsJogosultsagModel.lejarat > _utcnow_naive()
+        )
+        .all()
+    )
 
 
 @app.put("/mesterkulcs-jogosultsagok/{felhasznalo_id}", response_model=schemas.MesterkulcsJogosultsagResponse)
@@ -731,9 +1058,20 @@ def grant_master_key(
         .filter_by(felhasznaloid=felhasznalo_id)
         .first()
     )
+    now = _utcnow_naive()
+    if grant and grant.lejarat and grant.lejarat > now:
+        raise HTTPException(
+            status_code=409,
+            detail="A felhasználónak már van aktív mesterkulcs-jogosultsága.",
+        )
     if not grant:
-        grant = models.MesterkulcsJogosultsagModel(felhasznaloid=felhasznalo_id)
+        grant = models.MesterkulcsJogosultsagModel(
+            felhasznaloid=felhasznalo_id,
+            lejarat=now + MASTER_KEY_MAX_DURATION,
+        )
         db.add(grant)
+    else:
+        grant.lejarat = now + MASTER_KEY_MAX_DURATION
     target.is_mesterkulcs = True
     db.commit()
     db.refresh(grant)
@@ -768,4 +1106,9 @@ def get_audit_log(
     db: Session = Depends(get_db),
     _user: models.FelhasznaloModel = Depends(require_roles("Igazgató")),
 ):
-    return db.query(models.AuditLogModel).order_by(models.AuditLogModel.id.desc()).all()
+    return (
+        db.query(models.AuditLogModel)
+        .filter(models.AuditLogModel.muvelet != "API művelet")
+        .order_by(models.AuditLogModel.id.desc())
+        .all()
+    )

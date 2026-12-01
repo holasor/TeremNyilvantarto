@@ -53,7 +53,9 @@ class KulcsMozgasModel(Base):
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     kulcsid = Column(Integer, ForeignKey("KULCS.id"), nullable=False)
     felhasznaloid = Column(Integer, ForeignKey("FELHASZNALO.id"), nullable=False)
+    foglalasid = Column(Integer, nullable=True)
     kiadasideje = Column(DateTime, nullable=False)
+    visszaveteli_hatarido = Column(DateTime, nullable=True)
     visszavetelideje = Column(DateTime, nullable=True)
     visszaadva = Column(Boolean, nullable=False, default=False, server_default="0")
 
@@ -89,3 +91,4 @@ class MesterkulcsJogosultsagModel(Base):
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     felhasznaloid = Column(Integer, ForeignKey("FELHASZNALO.id"), nullable=False)
+    lejarat = Column(DateTime, nullable=True)
