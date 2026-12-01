@@ -39,27 +39,27 @@ function formatDateTime(value) {
 
 const floors = [
   { id: 'basement', label: 'Alagsor', number: 'B' },
-  { id: '0', label: 'Földszint', number: '01' },
+  { id: '0', label: 'Földszint', number: '0' },
   ...Array.from({ length: 11 }, (_, i) => ({
     id: String(i + 1),
     label: `${i + 1}. emelet`,
-    number: String(i + 2).padStart(2, '0'),
+    number: String(i + 1),
   })),
 ]
 
 // Clickable areas aligned with the building's window rows.
 // All positions are percentages of the original image.
 const floorClickAreas = [
-  { id: '11', top: 17.5, height: 5.8 },
-  { id: '10', top: 25.2, height: 5.5 },
-  { id: '9', top: 32.2, height: 5.5 },
-  { id: '8', top: 39.6, height: 5.5 },
-  { id: '7', top: 46.5, height: 5.5 },
-  { id: '6', top: 53.2, height: 5.5 },
-  { id: '5', top: 60.2, height: 5.5 },
-  { id: '4', top: 66.7, height: 5.5 },
-  { id: '3', top: 73.2, height: 5.5 },
-  { id: '2', top: 79.7, height: 5.5 },
+  { id: '10', top: 17.5, height: 5.8 },
+  { id: '9', top: 25.2, height: 5.5 },
+  { id: '8', top: 32.2, height: 5.5 },
+  { id: '7', top: 39.6, height: 5.5 },
+  { id: '6', top: 46.5, height: 5.5 },
+  { id: '5', top: 53.2, height: 5.5 },
+  { id: '4', top: 60.2, height: 5.5 },
+  { id: '3', top: 66.7, height: 5.5 },
+  { id: '2', top: 73.2, height: 5.5 },
+  { id: '1', top: 79.7, height: 5.5 },
   { id: '0', top: 86.3, height: 5.5 },
   { id: 'basement', top: 93.3, height: 5.8 },
 ]
@@ -123,17 +123,22 @@ export default function KeyManagement({ canManageKeys = false }) {
   }, [])
 
   function getFloorNumber(room) {
-    const roomNumber = String(room.teremszam || '').trim()
-    const match = roomNumber.match(/\d+/)
+  const roomNumber = String(room.teremszam || '').trim().toUpperCase()
 
-    if (!match) return null
+  // PCx belongs to the ground floor
+  if (/^PC\d+$/.test(roomNumber)) return 0
 
-    const number = Number(match[0])
+  // Rooms without a numeric room number belong to the basement
+  const match = roomNumber.match(/^\d+/)
 
-    if (number < 100) return 0
+  if (!match) return 'basement'
 
-    return Math.floor(number / 100)
-  }
+  const number = Number(match[0])
+
+  if (number < 100) return 0
+
+  return Math.floor(number / 100)
+}
 
   function getLatestMovement(keyId) {
     return movements
@@ -307,11 +312,13 @@ export default function KeyManagement({ canManageKeys = false }) {
     floor => floor.id === selectedFloor
   )
 
-  const floorRooms = selectedFloor === 'basement'
-    ? []
-    : rooms.filter(
-        room => getFloorNumber(room) === Number(selectedFloor)
-      )
+  const floorRooms = rooms.filter(
+  room => getFloorNumber(room) === (
+    selectedFloor === 'basement'
+      ? 'basement'
+      : Number(selectedFloor)
+  )
+)
 
   const visibleRooms = floorRooms.filter(room =>
     String(room.teremszam)
@@ -319,13 +326,14 @@ export default function KeyManagement({ canManageKeys = false }) {
       .includes(search.toLowerCase())
   )
 
-  const basementKeys = keys.filter(key => {
-    const roomExists = rooms.some(
-      room => String(room.id) === String(key.teremid)
-    )
+  const basementRoomIds = rooms
+  .filter(room => getFloorNumber(room) === 'basement')
+  .map(room => String(room.id))
 
-    return !roomExists || key.teremid == null
-  })
+const basementKeys = keys.filter(key =>
+  key.teremid == null ||
+  basementRoomIds.includes(String(key.teremid))
+)
 
   const visibleKeys = selectedFloor === 'basement'
     ? basementKeys

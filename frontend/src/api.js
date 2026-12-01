@@ -1,34 +1,59 @@
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+
+const API_BASE = (
+  import.meta.env.VITE_API_URL || 'http://localhost:8000'
+).replace(/\/+$/, '')
+
+function getStoredUser() {
+  try {
+    return JSON.parse(
+      sessionStorage.getItem('loggedInUser') || 'null'
+    )
+  } catch {
+    return null
+  }
+}
 
 export function apiFetch(path, options = {}) {
-  let user = null
-  try {
-    user = JSON.parse(sessionStorage.getItem('loggedInUser') || 'null')
-  } catch {
-    user = null
-  }
+  const user = getStoredUser()
+  const token = user?.access_token
 
   const headers = new Headers(options.headers || {})
-  if (user?.access_token) {
-    headers.set('Authorization', `Bearer ${user.access_token}`)
+
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
   }
 
-  return fetch(`${API_BASE}/${path}`, { ...options, headers })
+  return fetch(`${API_BASE}/${path.replace(/^\/+/, '')}`, {
+    ...options,
+    headers,
+  })
 }
 
 export async function apiFetchAllPages(path) {
   const limit = 100
+
   const firstResponse = await apiFetch(
     `${path}?page=1&limit=${limit}`
   )
 
   if (!firstResponse.ok) {
+    if (firstResponse.status === 401) {
+      throw new Error(
+        'Lejárt vagy hiányzó munkamenet. Jelentkezz be újra.'
+      )
+    }
+
     throw new Error(
       `Nem sikerült betölteni az adatokat (${firstResponse.status}).`
     )
   }
 
   const firstPage = await firstResponse.json()
+
+  if (!firstPage || !Array.isArray(firstPage.items)) {
+    throw new Error('Érvénytelen API válasz.')
+  }
+
   if (firstPage.pages <= 1) {
     return firstPage.items
   }
@@ -38,7 +63,8 @@ export async function apiFetchAllPages(path) {
       apiFetch(`${path}?page=${index + 2}&limit=${limit}`)
     )
   )
-  const failed = responses.find((response) => !response.ok)
+
+  const failed = responses.find(response => !response.ok)
 
   if (failed) {
     throw new Error(
@@ -47,7 +73,11 @@ export async function apiFetchAllPages(path) {
   }
 
   const pages = await Promise.all(
-    responses.map((response) => response.json())
+    responses.map(response => response.json())
   )
-  return [...firstPage.items, ...pages.flatMap((page) => page.items)]
+
+  return [
+    ...firstPage.items,
+    ...pages.flatMap(page => page.items),
+  ]
 }

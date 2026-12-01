@@ -8,17 +8,19 @@ import {
   GraduationCap,
   ShieldCheck,
   X,
+  Wrench,
 } from 'lucide-react'
 
 const links = [
   { to: '/', label: 'Áttekintés', icon: LayoutDashboard, end: true },
-  { to: '/foglalasok', label: 'Teremfoglalások', icon: CalendarDays },
+  { to: '/foglalasok', label: 'Foglalás naptár', icon: CalendarDays },
   { to: '/kulcskezeles', label: 'Kulcskezelés', icon: KeyRound },
   { to: '/termek', label: 'Termek és kulcsok', icon: DoorOpen },
+  { to: '/hibajegyek', label: 'Hibabejelentések', icon: Wrench },
   { to: '/riportok', label: 'Riportok és audit', icon: ChartNoAxesCombined },
 ]
 
-export default function Sidebar({ open, onClose }) {
+export default function Sidebar({ open, onClose, isAdmin }) {
   return (
     <>
       {open && (
@@ -66,7 +68,9 @@ export default function Sidebar({ open, onClose }) {
           </p>
 
           <nav className="space-y-1">
-            {links.map(({ to, label, icon: Icon, end }) => (
+            {links
+              .filter(({ to }) => to !== '/riportok' || isAdmin)
+              .map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}

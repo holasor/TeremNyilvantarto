@@ -13,6 +13,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { apiFetch, apiFetchAllPages } from '../api'
+import { useNavigate } from 'react-router-dom'
 
 const iconStyles = {
   blue: 'bg-blue-50 text-blue-600',
@@ -79,6 +80,7 @@ export default function Dashboard({ username = '' }) {
     rooms: [],
     users: [],
   })
+  const navigate = useNavigate()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
@@ -284,7 +286,7 @@ export default function Dashboard({ username = '' }) {
 
         <button
           type="button"
-          onClick={() => alert('A foglalási űrlapot a következő lépésben készítjük el.')}
+          onClick={() => navigate('/foglalas')}
           className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700"
         >
           <Plus size={18} />

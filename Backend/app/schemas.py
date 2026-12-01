@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, ConfigDict
 
 class FelhasznaloBase(BaseModel):
     nev: str
@@ -116,14 +116,19 @@ class HibajegyBase(BaseModel):
     leiras: str
     statusz: str
 
-class HibajegyCreate(HibajegyBase):
-    pass
+class HibajegyCreate(BaseModel):
+    teremid: str
+    leiras: str
 
-class HibajegyResponse(HibajegyBase):
+
+class HibajegyResponse(BaseModel):
     id: int
+    felhasznaloid: int
+    teremid: str
+    leiras: str
+    statusz: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class AuditLogBase(BaseModel):
     felhasznaloid: int
