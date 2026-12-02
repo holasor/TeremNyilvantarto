@@ -28,6 +28,7 @@ class TeremModel(Base):
     ferohely = Column(Integer, nullable=False)
     epulet = Column(String(100), nullable=False)
     felszereles = Column(String(1000), nullable=False, default="", server_default="")
+    emelet = Column(String(20), nullable=True)
 
 class KulcsModel(Base):
     __tablename__ = "KULCS"
@@ -35,6 +36,7 @@ class KulcsModel(Base):
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     teremid = Column(String(50), ForeignKey("TEREM.id"), nullable=False)
     statusz = Column(String(50), nullable=False)
+    nev = Column(String(100), nullable=False, default="", server_default="")
 
 class FoglalasModel(Base):
     __tablename__ = "FOGLALAS"

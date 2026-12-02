@@ -1,6 +1,22 @@
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel, EmailStr, Field, ConfigDict
+
+TeremFloor = Literal[
+    "basement",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+]
 
 class FelhasznaloBase(BaseModel):
     nev: str
@@ -39,15 +55,18 @@ class TeremBase(BaseModel):
     ferohely: int
     epulet: str
     felszereles: str = ""
+    emelet: TeremFloor | None = None
 
 class TeremCreate(TeremBase):
     pass
 
 class TeremUpdate(BaseModel):
+    id: str | None = None
     teremszam: str
     ferohely: int
     epulet: str
     felszereles: str = ""
+    emelet: TeremFloor | None = None
 
 class TeremResponse(TeremBase):
     class Config:
@@ -56,9 +75,15 @@ class TeremResponse(TeremBase):
 class KulcsBase(BaseModel):
     teremid: str
     statusz: str
+    nev: str = ""
 
 class KulcsCreate(BaseModel):
     teremid: str
+    nev: str = Field(default="", max_length=100)
+
+class KulcsUpdate(BaseModel):
+    teremid: str
+    nev: str = Field(default="", max_length=100)
 
 class KulcsResponse(KulcsBase):
     id: int

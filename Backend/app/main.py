@@ -271,6 +271,7 @@ async def lifespan(app: FastAPI):
         for table in (
             "FOGLALAS",
             "TEREM",
+            "KULCS",
             "KULCSMOZGAS",
             "MESTERKULCS_JOGOSULTSAG",
         )
@@ -279,6 +280,8 @@ async def lifespan(app: FastAPI):
         ("FOGLALAS", "statusz"): "VARCHAR(30) NOT NULL DEFAULT 'aktiv'",
         ("FOGLALAS", "specialis_igeny"): "VARCHAR(1000) NOT NULL DEFAULT ''",
         ("TEREM", "felszereles"): "VARCHAR(1000) NOT NULL DEFAULT ''",
+        ("TEREM", "emelet"): "VARCHAR(20) NULL",
+        ("KULCS", "nev"): "VARCHAR(100) NOT NULL DEFAULT ''",
         ("KULCSMOZGAS", "foglalasid"): "INTEGER NULL",
         ("KULCSMOZGAS", "visszaveteli_hatarido"): "DATETIME NULL",
         ("KULCSMOZGAS", "visszaadva"): "BIT NOT NULL DEFAULT 0",
@@ -446,6 +449,13 @@ def create_terem(
         raise HTTPException(status_code=400, detail="Ilyen ID-jú terem már létezik.")
     db_terem = models.TeremModel(**terem.model_dump())
     db.add(db_terem)
+    db.flush()
+    db.add(
+        models.KulcsModel(
+            teremid=terem.id,
+            statusz="Elérhető",
+        )
+    )
     db.commit()
     db.refresh(db_terem)
     _audit(db, user.id, f"Terem létrehozása: {terem.id}")
@@ -462,12 +472,39 @@ def update_terem(
     db_terem = db.query(models.TeremModel).filter_by(id=terem_id).first()
     if not db_terem:
         raise HTTPException(status_code=404, detail="A terem nem található.")
-    for field, value in terem.model_dump().items():
-        setattr(db_terem, field, value)
-    db.commit()
-    db.refresh(db_terem)
-    _audit(db, user.id, f"Terem módosítása: {terem_id}")
-    return db_terem
+    updated_fields = terem.model_dump(exclude_unset=True)
+    new_id = updated_fields.pop("id", None) or terem_id
+    if new_id != terem_id:
+        if db.query(models.TeremModel).filter_by(id=new_id).first():
+            raise HTTPException(
+                status_code=400,
+                detail="Ilyen ID-jú terem már létezik.",
+            )
+
+        updated_fields.setdefault("emelet", db_terem.emelet)
+        updated_room = models.TeremModel(id=new_id, **updated_fields)
+        db.add(updated_room)
+        db.flush()
+        for model in (
+            models.KulcsModel,
+            models.FoglalasModel,
+            models.HibajegyModel,
+            models.KarbantartasiIdosavModel,
+        ):
+            db.query(model).filter_by(teremid=terem_id).update(
+                {"teremid": new_id},
+                synchronize_session=False,
+            )
+        db.delete(db_terem)
+        db.flush()
+    else:
+        for field, value in updated_fields.items():
+            setattr(db_terem, field, value)
+        updated_room = db_terem
+    db.flush()
+    db.refresh(updated_room)
+    _audit(db, user.id, f"Terem módosítása: {terem_id} -> {new_id}")
+    return updated_room
 
 
 @app.delete("/termek/{terem_id}")
@@ -481,13 +518,19 @@ def delete_terem(
         raise HTTPException(status_code=404, detail="A terem nem található.")
     if (
         db.query(models.FoglalasModel).filter_by(teremid=terem_id).first()
-        or db.query(models.KulcsModel).filter_by(teremid=terem_id).first()
+        or db.query(models.KulcsMozgasModel)
+        .join(models.KulcsModel)
+        .filter(models.KulcsModel.teremid == terem_id)
+        .first()
         or db.query(models.HibajegyModel).filter_by(teremid=terem_id).first()
         or db.query(models.KarbantartasiIdosavModel)
         .filter_by(teremid=terem_id)
         .first()
     ):
         raise HTTPException(status_code=409, detail="A terem még hivatkozásokkal rendelkezik.")
+    db.query(models.KulcsModel).filter_by(teremid=terem_id).delete(
+        synchronize_session=False
+    )
     db.delete(terem)
     db.commit()
     _audit(db, user.id, f"Terem törlése: {terem_id}")
@@ -578,6 +621,7 @@ def get_kulcsok(
             "id": key.id,
             "teremid": key.teremid,
             "statusz": status_by_key.get(key.id, "Elérhető"),
+            "nev": key.nev,
         }
         for key in keys
     ]
@@ -594,11 +638,38 @@ def create_kulcs(
     db_kulcs = models.KulcsModel(
         teremid=kulcs.teremid,
         statusz="Elérhető",
+        nev=kulcs.nev,
     )
     db.add(db_kulcs)
     db.commit()
     db.refresh(db_kulcs)
     _audit(db, user.id, f"Kulcs létrehozása: {db_kulcs.id}")
+    return db_kulcs
+
+
+@app.put("/kulcsok/{kulcs_id}", response_model=schemas.KulcsResponse)
+def update_kulcs(
+    kulcs_id: int,
+    kulcs: schemas.KulcsUpdate,
+    db: Session = Depends(get_db),
+    user: models.FelhasznaloModel = admin_user,
+):
+    db_kulcs = db.query(models.KulcsModel).filter_by(id=kulcs_id).first()
+    if not db_kulcs:
+        raise HTTPException(status_code=404, detail="A kulcs nem található.")
+    if not db.query(models.TeremModel).filter_by(id=kulcs.teremid).first():
+        raise HTTPException(status_code=404, detail="A megadott terem nem létezik.")
+
+    old_room_id = db_kulcs.teremid
+    db_kulcs.teremid = kulcs.teremid
+    db_kulcs.nev = kulcs.nev
+    db.commit()
+    db.refresh(db_kulcs)
+    _audit(
+        db,
+        user.id,
+        f"Kulcs módosítása: {kulcs_id} ({old_room_id} -> {kulcs.teremid})",
+    )
     return db_kulcs
 
 
@@ -742,6 +813,26 @@ def create_kulcsmozgas(
             status_code=409,
             detail="A kulcs már ki van adva vagy egy másik időszakra le van foglalva.",
         )
+    issued_room_key = (
+        db.query(models.KulcsMozgasModel)
+        .join(
+            models.KulcsModel,
+            models.KulcsModel.id == models.KulcsMozgasModel.kulcsid,
+        )
+        .filter(
+            models.KulcsModel.teremid == key.teremid,
+            models.KulcsMozgasModel.kulcsid != key.id,
+            models.KulcsMozgasModel.visszavetelideje.is_(None),
+            models.KulcsMozgasModel.kiadasideje <= now,
+        )
+        .first()
+    )
+    if issued_room_key:
+        raise HTTPException(
+            status_code=409,
+            detail="A terem egy másik kulcsa már ki van adva.",
+        )
+
     db_mozgas = models.KulcsMozgasModel(
         kulcsid=mozgas.kulcsid,
         felhasznaloid=mozgas.felhasznaloid,

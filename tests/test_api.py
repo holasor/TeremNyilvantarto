@@ -183,8 +183,89 @@ def test_terem_letrehozasa(client):
     assert response.json()["id"] == "T101"
     assert response.json()["ferohely"] == 30
     assert response.json()["felszereles"] == "projektor, labor"
+    keys = client.get("/kulcsok").json()
+    assert len(keys) == 1
+    assert keys[0]["teremid"] == "T101"
+    assert keys[0]["statusz"] == "Elérhető"
     filtered = client.get("/termek?minimum_ferohely=25&felszereles=projektor")
     assert [room["id"] for room in filtered.json()] == ["T101"]
+
+
+def test_teremhez_manualisan_is_letrehozhato_tovabbi_kulcs(client):
+    client.post(
+        "/termek",
+        json={
+            "id": "T101",
+            "teremszam": "101",
+            "ferohely": 30,
+            "epulet": "A",
+        },
+    )
+
+    response = client.post(
+        "/kulcsok",
+        json={"teremid": "T101", "nev": "Tartalékkulcs"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["teremid"] == "T101"
+    assert response.json()["nev"] == "Tartalékkulcs"
+    assert len(client.get("/kulcsok").json()) == 2
+
+
+def test_kulcs_neve_es_teremhez_rendelese_szerkesztheto(client, alapadatok):
+    client.post(
+        "/termek",
+        json={
+            "id": "T202",
+            "teremszam": "202",
+            "ferohely": 20,
+            "epulet": "B",
+        },
+    )
+    key = client.post(
+        "/kulcsok",
+        json={"teremid": "T101", "nev": "Tartalékkulcs"},
+    ).json()
+
+    response = client.put(
+        f"/kulcsok/{key['id']}",
+        json={"teremid": "T202", "nev": "Labor kulcs"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == key["id"]
+    assert response.json()["teremid"] == "T202"
+    assert response.json()["nev"] == "Labor kulcs"
+
+
+def test_kulcs_torlese(client, alapadatok):
+    key = client.get("/kulcsok").json()[0]
+
+    response = client.delete(f"/kulcsok/{key['id']}")
+
+    assert response.status_code == 200
+    assert all(
+        item["id"] != key["id"] for item in client.get("/kulcsok").json()
+    )
+
+
+def test_mozgassal_rendelkezo_kulcs_nem_torolheto(client, alapadatok):
+    key = client.get("/kulcsok").json()[0]
+    movement = client.post(
+        "/kulcsmozgasok",
+        json={
+            "kulcsid": key["id"],
+            "felhasznaloid": alapadatok["felhasznalo"]["id"],
+            "kiadasideje": "2000-01-01T00:00:00",
+        },
+    )
+    assert movement.status_code == 200
+
+    response = client.delete(f"/kulcsok/{key['id']}")
+
+    assert response.status_code == 409
+    assert any(item["id"] == key["id"] for item in client.get("/kulcsok").json())
 
 
 def test_letezo_terem_szerkesztese(client, alapadatok):
@@ -205,13 +286,105 @@ def test_letezo_terem_szerkesztese(client, alapadatok):
         "ferohely": 36,
         "epulet": "B",
         "felszereles": "projektor, tábla",
+        "emelet": None,
     }
+
+
+def test_terem_emelet_beallitasa_es_megorzese_szerkesztesnel(client, alapadatok):
+    set_floor = client.put(
+        "/termek/T101",
+        json={
+            "id": "T101",
+            "teremszam": "101",
+            "ferohely": 30,
+            "epulet": "A",
+            "felszereles": "projektor, labor",
+            "emelet": "basement",
+        },
+    )
+    assert set_floor.status_code == 200
+    assert set_floor.json()["emelet"] == "basement"
+
+    update_room = client.put(
+        "/termek/T101",
+        json={
+            "id": "T101",
+            "teremszam": "101",
+            "ferohely": 32,
+            "epulet": "A",
+            "felszereles": "projektor",
+        },
+    )
+
+    assert update_room.status_code == 200
+    assert update_room.json()["emelet"] == "basement"
+
+
+def test_terem_azonositojanak_szerkesztese(client, alapadatok):
+    key_response = client.post("/kulcsok", json={"teremid": "T101"})
+    assert key_response.status_code == 200
+    floor_response = client.put(
+        "/termek/T101",
+        json={
+            "id": "T101",
+            "teremszam": "101",
+            "ferohely": 30,
+            "epulet": "A",
+            "felszereles": "projektor, labor",
+            "emelet": "4",
+        },
+    )
+    assert floor_response.status_code == 200
+
+    response = client.put(
+        "/termek/T101",
+        json={
+            "id": "T101-NEW",
+            "teremszam": "101",
+            "ferohely": 30,
+            "epulet": "A",
+            "felszereles": "projektor, labor",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == "T101-NEW"
+    assert response.json()["emelet"] == "4"
+    assert [room["id"] for room in client.get("/termek").json()] == ["T101-NEW"]
+    assert client.get("/kulcsok").json()[0]["teremid"] == "T101-NEW"
+
+
+def test_terem_azonositoja_nem_lehet_meglevo_azonosito(client, alapadatok):
+    client.post(
+        "/termek",
+        json={
+            "id": "T202",
+            "teremszam": "202",
+            "ferohely": 20,
+            "epulet": "B",
+        },
+    )
+
+    response = client.put(
+        "/termek/T101",
+        json={
+            "id": "T202",
+            "teremszam": "101",
+            "ferohely": 30,
+            "epulet": "A",
+            "felszereles": "",
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Ilyen ID-jú terem már létezik."
 
 
 def test_nem_letezo_terem_szerkesztese_404(client):
     response = client.put(
         "/termek/NINCS",
         json={
+            "id": "NINCS",
             "teremszam": "1",
             "ferohely": 1,
             "epulet": "A",
@@ -243,6 +416,25 @@ def test_terem_torlese(client, alapadatok):
 
     assert response.status_code == 200
     assert response.json()["message"] == "Terem sikeresen törölve."
+    assert client.get("/kulcsok").json() == []
+
+
+def test_terem_kulcsmozgassal_nem_torolheto(client, alapadatok):
+    key = client.get("/kulcsok").json()[0]
+    movement = client.post(
+        "/kulcsmozgasok",
+        json={
+            "kulcsid": key["id"],
+            "felhasznaloid": alapadatok["felhasznalo"]["id"],
+            "kiadasideje": "2000-01-01T00:00:00",
+        },
+    )
+    assert movement.status_code == 200
+
+    response = client.delete("/termek/T101")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "A terem még hivatkozásokkal rendelkezik."
 
 
 def test_nem_letezo_terem_torlese(client):
@@ -630,6 +822,77 @@ def test_kulcsmozgas_idobelyeg_szerveroldali_es_visszavetel(client, alapadatok):
     assert next(item for item in listed_keys.json() if item["id"] == key.json()["id"])[
         "statusz"
     ] == "Elérhető"
+
+
+def test_terem_tobb_kulcsa_kozul_egyszerre_csak_egy_adhato_ki(client, alapadatok):
+    first_key = client.get("/kulcsok").json()[0]
+    second_key = client.post(
+        "/kulcsok",
+        json={"teremid": alapadatok["terem"]["id"]},
+    ).json()
+    user_id = alapadatok["felhasznalo"]["id"]
+
+    first_issue = client.post(
+        "/kulcsmozgasok",
+        json={
+            "kulcsid": first_key["id"],
+            "felhasznaloid": user_id,
+            "kiadasideje": "2000-01-01T00:00:00",
+        },
+    )
+    assert first_issue.status_code == 200
+
+    blocked_issue = client.post(
+        "/kulcsmozgasok",
+        json={
+            "kulcsid": second_key["id"],
+            "felhasznaloid": user_id,
+            "kiadasideje": "2000-01-01T00:00:00",
+        },
+    )
+    assert blocked_issue.status_code == 409
+    assert blocked_issue.json()["detail"] == (
+        "A terem egy másik kulcsa már ki van adva."
+    )
+
+    client.post(
+        "/termek",
+        json={
+            "id": "T202",
+            "teremszam": "202",
+            "ferohely": 20,
+            "epulet": "B",
+        },
+    )
+    other_room_key = next(
+        key
+        for key in client.get("/kulcsok").json()
+        if key["teremid"] == "T202"
+    )
+    other_room_issue = client.post(
+        "/kulcsmozgasok",
+        json={
+            "kulcsid": other_room_key["id"],
+            "felhasznaloid": user_id,
+            "kiadasideje": "2000-01-01T00:00:00",
+        },
+    )
+    assert other_room_issue.status_code == 200
+
+    returned = client.post(
+        f"/kulcsmozgasok/{first_issue.json()['id']}/visszavetel"
+    )
+    assert returned.status_code == 200
+
+    allowed_issue = client.post(
+        "/kulcsmozgasok",
+        json={
+            "kulcsid": second_key["id"],
+            "felhasznaloid": user_id,
+            "kiadasideje": "2000-01-01T00:00:00",
+        },
+    )
+    assert allowed_issue.status_code == 200
 
 
 def test_kulcs_foglalashoz_kotve_a_foglalashoz_tartozo_teremhez_adodik(
