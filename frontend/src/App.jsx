@@ -62,7 +62,9 @@ export default function App() {
         <Route path="/foglalasok" element={<Bookings />} />
         <Route
           path="kulcskezeles"
-          element={<KeyManagement canManageKeys={canManageKeys} />}
+          element={
+            <KeyManagement canManageKeys={canManageKeys} isAdmin={isAdmin} />
+          }
         />
         <Route
           path="/termek"
