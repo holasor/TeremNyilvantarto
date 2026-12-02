@@ -5,7 +5,7 @@ import Sidebar from './Sidebar'
 import Header from './Header'
 
 
-export default function AppLayout({ username, onLogout }) {
+export default function AppLayout({ username, onLogout, isAdmin }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
   return (
@@ -13,6 +13,7 @@ export default function AppLayout({ username, onLogout }) {
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
+        isAdmin={isAdmin}
       />
 
       <div className="min-h-screen lg:pl-64">

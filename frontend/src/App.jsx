@@ -6,6 +6,9 @@ import Login from './pages/Login'
 import Bookings from './pages/Bookings'
 import KeyManagement from './pages/KeyManagement'
 import RoomManagement from './pages/RoomManagement'
+import Reports from './pages/Reports'
+import Hibabejelentes from './pages/Issues'
+import BookingCreate from './pages/BookingCreate'
 
 export default function App() {
   const [loggedInUser, setLoggedInUser] = useState(() => {
@@ -50,6 +53,7 @@ export default function App() {
             ? <AppLayout
                 username={loggedInUser.nev || loggedInUser.email || ''}
                 onLogout={handleLogout}
+                isAdmin={isAdmin}
               />
             : <Navigate to="/login" replace />
         }
@@ -64,12 +68,23 @@ export default function App() {
           path="/termek"
           element={<RoomManagement isAdmin={isAdmin} />}
         />
+        <Route
+          path="/riportok"
+          element={
+            isAdmin
+              ? <Reports />
+              : <Navigate to="/" replace />
+          }
+        />
+        <Route path="/hibajegyek" element={<Hibabejelentes />} />
+        <Route path="/foglalas" element={<BookingCreate />} />
       </Route>
 
       <Route
         path="*"
         element={<Navigate to={loggedInUser ? '/' : '/login'} replace />}
       />
+      
     </Routes>
   )
 }

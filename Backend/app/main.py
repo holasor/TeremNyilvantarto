@@ -315,7 +315,11 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Terem- és Kulcsnyilvántartó Rendszer", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -928,6 +932,7 @@ def get_hibajegyek(
     return db.query(models.HibajegyModel).all()
 
 
+
 @app.post("/hibajegyek", response_model=schemas.HibajegyResponse)
 def create_hibajegy(
     hibajegy: schemas.HibajegyCreate,
@@ -936,16 +941,39 @@ def create_hibajegy(
         require_roles("Oktató", "Portás", "Admin")
     ),
 ):
-    if user.szerepkor != "Admin" and hibajegy.felhasznaloid != user.id:
-        raise HTTPException(status_code=403, detail="Csak saját nevedben adhatsz le hibajegyet.")
-    if not db.query(models.TeremModel).filter_by(id=hibajegy.teremid).first():
-        raise HTTPException(status_code=404, detail="A megadott terem nem található.")
-    hibajegy_db = models.HibajegyModel(**hibajegy.model_dump())
+    # Check whether the room exists
+    room = (
+        db.query(models.TeremModel)
+        .filter_by(id=hibajegy.teremid)
+        .first()
+    )
+
+    if not room:
+        raise HTTPException(
+            status_code=404,
+            detail="A megadott terem nem található."
+        )
+
+    # Create the issue using the authenticated user
+    hibajegy_db = models.HibajegyModel(
+        felhasznaloid=user.id,
+        teremid=hibajegy.teremid,
+        leiras=hibajegy.leiras,
+        statusz="Nyitott",
+    )
+
     db.add(hibajegy_db)
     db.commit()
     db.refresh(hibajegy_db)
-    _audit(db, user.id, f"Hibajegy létrehozása: {hibajegy_db.id}")
+
+    _audit(
+        db,
+        user.id,
+        f"Hibajegy létrehozása: {hibajegy_db.id}"
+    )
+
     return hibajegy_db
+
 
 
 @app.delete("/hibajegyek/{hibajegy_id}")
