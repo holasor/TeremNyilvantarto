@@ -42,7 +42,8 @@ Egyetemi Kulcs- és Teremnyilvántartó Rendszer a Projektlabor tárgyhoz.
     Database:1433
 
 
-Teszt felhasználók
+Teszt felhasználók:
+
         Név: "Oktató"
         Email: "oktato@test.com"
         Jelszó: "Teszt123"
