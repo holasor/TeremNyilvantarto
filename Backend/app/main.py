@@ -1132,7 +1132,7 @@ def revoke_master_key(
 @app.get("/audit-log", response_model=list[schemas.AuditLogResponse])
 def get_audit_log(
     db: Session = Depends(get_db),
-    _user: models.FelhasznaloModel = admin_user,
+    _user: models.FelhasznaloModel = Depends(require_roles("Igazgató")),
 ):
     return (
         db.query(models.AuditLogModel)
